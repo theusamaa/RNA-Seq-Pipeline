@@ -1,0 +1,142 @@
+# Step 1: Reference Genome: Genome assembly (Your reference genonme) will be downloaded from NCBI and only transcripts FASTA and annotation features (genomic.gtf) will be used.
+All the files were directly will be used for assembly. Install Salmon and Salmon index was made using transcripts FASTA file (rna.fna). The rna.fna is a FASTA of transcript sequences (cDNA) and contains both transcript_ids and gene_ids.
+# Note: this step will be done on UBUNTU TERMINAL. All the samples are already trimmed and processed after the QC passed.
+
+# Paths
+TRANSCRIPT_FA="$DIR/06.Transcriptome_annotation/rna.fna"
+INDEX_DIR="$DIR/09.Salmon_index"
+
+# Make index folder
+mkdir -p "$INDEX_DIR"
+
+# Build Salmon index (quasi-mapping, default in Salmon 1.4)
+salmon index -t "$TRANSCRIPT_FA" -i "$INDEX_DIR" -k 31
+
+
+#	step 2: All Samples will now be mapped with Salmon index one by one to get transcript quantification of each sample. 
+
+ # Paths
+RAWDATA_DIR="$DIR/01.RawData"
+QUANT_DIR="$DIR/10.Salmon_quant"
+
+mkdir -p "$QUANT_DIR" 
+
+# Loop through all sample folders D1–D36  (change this according to your sample name, number, and folder)
+for folder in "$RAWDATA_DIR"/D*; do
+    subfolder=$(basename "$folder")
+    mkdir -p "$QUANT_DIR/$subfolder"
+
+    for fq1 in "$folder"/*_1.fq.gz; do
+        fq2="${fq1/_1.fq.gz/_2.fq.gz}"
+        sample=$(basename "$fq1" _1.fq.gz)
+
+        echo "=== Quantifying $sample in $subfolder ==="
+
+        salmon quant -i "$INDEX_DIR" \
+            -l A \
+            -1 "$fq1" \
+            -2 "$fq2" \
+            -p 8 \
+            --validateMappings \
+            -o "$QUANT_DIR/$subfolder/$sample"
+    done
+done
+
+echo "=== Salmon quantification completed! ==="
+
+
+# step 3: These quantification files will now be imported into (R) and transcript and gene mapping (tx2gene) will be done using the genomic.gft file.
+
+library(rtracklayer)
+
+#Import GTF
+gtf <- rtracklayer::import("genomic.gtf")
+gtf_df <- as.data.frame(gtf)
+
+# Keep transcript rows and map to gene IDs
+library(dplyr)
+tx2gene <- gtf_df %>%
+  dplyr::filter(type == "transcript") %>%
+  dplyr::select(transcript_id, gene_id) %>%
+  dplyr::distinct()
+
+# Check
+head(tx2gene)
+
+
+# Step 4: Import Salmon quantification files using tximport
+# List all quant.sf files
+files <- list.files(pattern = "quant.sf$", recursive = TRUE, full.names = TRUE)
+head(files)
+# Name the files by first-level folder (optional)
+names(files) <- basename(dirname(dirname(files)))
+# Import using tximport
+txi <- tximport(files, type = "salmon", tx2gene = tx2gene)
+view(tx2gene)
+t <- as.data.frame(tx2gene)
+library(writexl)
+write_xlsx(t, "Transcript_ID_TO_Gene_ID.xlsx")
+# Check gene-level counts
+head(txi$counts)
+
+
+# Step 5: Prepare sample information for DESeq2. Make a separate file with the information about samples: treatments, Days, and genotypes etc. and upload in R.
+library(readxl)
+sample_info <- read_excel("Sample_info.xlsx")
+view(sample_info)
+sample_info$Genotype <- as.factor(sample_info$Genotype)
+sample_info$Treatment <- as.factor(sample_info$Treatment)
+sample_info$Block <- as.factor(sample_info$Block)
+head(sample_info)
+
+# Matching sample info with the Dataset
+counts_t <- t(txi$counts)
+all(colnames(txi$counts_t) == rownames(sample_info))  # Should return TRUE
+
+view(counts_t)
+gene_counts <- t(counts_t)
+view(gene_counts)
+gene_counts <- as.data.frame(gene_counts)
+nrow(gene_counts)
+gene_counts_export <- gene_counts %>%
+  tibble::rownames_to_column(var = "Gene")
+write_xlsx(gene_counts_export, "Total_Gene_Count.xlsx")
+head(gene_counts)
+
+# Step 6: Differential expression with DESeq2
+library(DESeq2)
+
+sample_info$Genotype <- gsub("-", "_", sample_info$Genotype)
+sample_info$Treatment <- gsub("-", "_", sample_info$Treatment)
+sample_info$Block <- gsub("-", "_", sample_info$Block)
+
+# Pairwise Comparisons (Control vs. Drought etc.)
+dds <- DESeqDataSetFromTximport(txi, 
+                                colData = sample_info, 
+                                design = ~ Block + Genotype + Treatment + Genotype:Treatment)
+dds <- DESeq(dds)
+resultsNames(dds)
+levels(dds$Genotype)
+levels(dds$Treatment)
+
+
+# Step 6: Drought vs Control for each genotype
+res_genotype1 <- results(dds, name = "Treatment_Drought_vs_Control")     
+res_genptype2 <- results(dds, contrast = list(c("Treatment_Drought_vs_Control", "Genotype2.TreatmentDrought")))
+res_genptype3 <- results(dds, contrast = list(c("Treatment_Drought_vs_Control", "Genotype3.TreatmentDrought")))
+
+# Step 7: DEGs filtering at a specific threshold
+library(dplyr)
+filter_DEGs <- function(res) {
+  as.data.frame(res) %>%
+    filter(!is.na(padj)) %>%
+    filter(padj <= 0.01 & abs(log2FoldChange) >= 1.5)
+}
+
+DEGs_genotype1 <- filter_DEGs(res_genotype1)
+DEGs_genotype2 <- filter_DEGs(res_genotype2)
+head(DEGs_genotype1)
+row.names(DEGs_genotype1)
+
+#Step 8-9: GO and KEGG Analysis of all the DEGs of each comparison for each genotype.
+    
